@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '24'
       - name: Prepare the standalone synthetic pilot
@@ -397,7 +397,7 @@ jobs:
             mkdir -p "release-files/v$version"
             cp "dist-$version/$installer" "dist-$version/$installer.blockmap" "dist-$version/latest.yml" "release-files/v$version/"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-pilot-release-files
           path: pilot/release-files
@@ -409,7 +409,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: windows-pilot-release-files
           path: release-files
