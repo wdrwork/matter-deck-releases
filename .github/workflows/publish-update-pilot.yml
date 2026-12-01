@@ -1,0 +1,438 @@
+name: Publish Windows update pilot
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency: publish-windows-update-pilot
+jobs:
+  build:
+    if: github.repository == 'wdrwork/matter-deck-releases' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Prepare the standalone synthetic pilot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pilot
+          cd pilot
+          cat > 'package.json' <<'MATTER_DECK_PILOT_EOF'
+          {
+            "name": "matter-deck-update-pilot",
+            "version": "0.1.0",
+            "description": "Synthetic Windows update test for Matter Deck",
+            "main": "main.cjs",
+            "private": true,
+            "scripts": {
+              "build:win": "electron-builder --win nsis --x64 --publish never"
+            },
+            "dependencies": {
+              "electron-updater": "6.8.9"
+            },
+            "devDependencies": {
+              "electron": "44.7.0",
+              "electron-builder": "26.15.3"
+            },
+            "build": {
+              "appId": "local.matterdesk.updatepilot",
+              "productName": "Matter Deck Update Pilot",
+              "artifactName": "MatterDeckUpdatePilot-Setup-${version}.${ext}",
+              "files": [
+                "main.cjs",
+                "workspace.cjs",
+                "preload.cjs",
+                "index.html",
+                "renderer.js",
+                "styles.css"
+              ],
+              "mac": {
+                "identity": null
+              },
+              "win": {
+                "target": [
+                  "nsis"
+                ]
+              },
+              "nsis": {
+                "oneClick": true,
+                "perMachine": false,
+                "deleteAppDataOnUninstall": false
+              },
+              "publish": {
+                "provider": "github",
+                "owner": "wdrwork",
+                "repo": "matter-deck-releases",
+                "private": false
+              }
+            }
+          }
+          MATTER_DECK_PILOT_EOF
+          cat > 'main.cjs' <<'MATTER_DECK_PILOT_EOF'
+          const { app, BrowserWindow, ipcMain } = require('electron');
+          const { autoUpdater } = require('electron-updater');
+          const path = require('node:path');
+          const { openWorkspace } = require('./workspace.cjs');
+
+          if (!app.requestSingleInstanceLock()) {
+            app.quit();
+          } else {
+            app.whenReady().then(runPilot);
+          }
+
+          function runPilot() {
+            const workspace = openWorkspace(path.join(app.getPath('userData'), 'synthetic-workspace.db'));
+            const window = new BrowserWindow({
+              width: 665,
+              height: 510,
+              webPreferences: {
+                preload: path.join(__dirname, 'preload.cjs'),
+                sandbox: true,
+              },
+            });
+            window.webContents.on('will-navigate', (event) => event.preventDefault());
+            window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+            app.on('second-instance', () => {
+              if (!window.isDestroyed()) window.focus();
+            });
+            app.on('window-all-closed', () => app.quit());
+            app.once('quit', () => workspace.close());
+
+            let downloaded = false;
+            let status = 'Ready to check for updates.';
+            const canUpdate = process.platform === 'win32' && app.isPackaged;
+            if (!canUpdate) status = 'Update checks are available in the installed Windows pilot.';
+
+            function setStatus(message) {
+              status = message;
+              if (!window.isDestroyed()) window.webContents.send('pilot:update', { status, downloaded });
+            }
+
+            function checkForUpdate() {
+              if (canUpdate && !downloaded) autoUpdater.checkForUpdates().catch(() => {});
+            }
+
+            autoUpdater.autoInstallOnAppQuit = false;
+            autoUpdater.on('checking-for-update', () => setStatus('Checking GitHub for an update…'));
+            autoUpdater.on('update-available', (release) => setStatus(`Downloading ${release.version} from GitHub…`));
+            autoUpdater.on('update-not-available', () => setStatus('This is the latest published pilot version.'));
+            autoUpdater.on('update-downloaded', (release) => {
+              downloaded = true;
+              setStatus(`Version ${release.version} is ready to install.`);
+            });
+            autoUpdater.on('error', (error) => setStatus(`Update check or download failed. ${error.message}`));
+
+            ipcMain.handle('pilot:read', () => ({ ...workspace.read(), version: app.getVersion(), status, canUpdate }));
+            ipcMain.handle('pilot:save', (_event, matter, task) => workspace.save(matter, task));
+            ipcMain.handle('pilot:check', checkForUpdate);
+            ipcMain.handle('pilot:install', () => {
+              if (downloaded) autoUpdater.quitAndInstall();
+            });
+
+            window.webContents.once('did-finish-load', checkForUpdate);
+            window.loadFile('index.html');
+          }
+          MATTER_DECK_PILOT_EOF
+          cat > 'workspace.cjs' <<'MATTER_DECK_PILOT_EOF'
+          const { DatabaseSync } = require('node:sqlite');
+
+          function openWorkspace(path) {
+            const db = new DatabaseSync(path);
+            db.exec(`
+              CREATE TABLE IF NOT EXISTS workspace (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                matter TEXT NOT NULL,
+                task TEXT NOT NULL
+              );
+              INSERT OR IGNORE INTO workspace (id, matter, task)
+              VALUES (1, 'Synthetic records cleanup', 'Review sample retention schedule');
+            `);
+            const select = db.prepare('SELECT matter, task FROM workspace WHERE id = 1');
+            const update = db.prepare('UPDATE workspace SET matter = ?, task = ? WHERE id = 1');
+            return {
+              read: () => select.get(),
+              save(matter, task) {
+                if (typeof matter !== 'string' || matter.trim().length === 0 || matter.length > 200 ||
+                    typeof task !== 'string' || task.trim().length === 0 || task.length > 200) {
+                  throw new Error('Enter a matter and task of 1 to 200 characters each.');
+                }
+                update.run(matter.trim(), task.trim());
+                return select.get();
+              },
+              close: () => db.close(),
+            };
+          }
+
+          module.exports = { openWorkspace };
+          MATTER_DECK_PILOT_EOF
+          cat > 'preload.cjs' <<'MATTER_DECK_PILOT_EOF'
+          const { contextBridge, ipcRenderer } = require('electron');
+
+          contextBridge.exposeInMainWorld('pilot', {
+            read: () => ipcRenderer.invoke('pilot:read'),
+            save: (matter, task) => ipcRenderer.invoke('pilot:save', matter, task),
+            check: () => ipcRenderer.invoke('pilot:check'),
+            install: () => ipcRenderer.invoke('pilot:install'),
+            onUpdate(callback) {
+              ipcRenderer.on('pilot:update', (_event, payload) => callback(payload));
+            },
+          });
+          MATTER_DECK_PILOT_EOF
+          cat > 'index.html' <<'MATTER_DECK_PILOT_EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; form-action 'none'">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Matter Deck Update Pilot</title>
+            <link rel="stylesheet" href="styles.css">
+            <script src="renderer.js" defer></script>
+          </head>
+          <body>
+            <main>
+              <header>
+                <h1>Matter Deck Update Pilot</h1>
+                <p id="version"></p>
+              </header>
+              <form id="workspace">
+                <label for="matter">Synthetic matter</label>
+                <input id="matter" required maxlength="200">
+                <label for="task">Synthetic task</label>
+                <input id="task" required maxlength="200">
+                <button type="submit">Save workspace</button>
+                <output id="save-status" aria-live="polite"></output>
+              </form>
+              <section aria-label="Application update">
+                <p id="update-status" aria-live="polite"></p>
+                <button id="check" type="button" disabled>Check for update</button>
+                <button id="install" type="button" hidden>Restart to update</button>
+              </section>
+            </main>
+          </body>
+          </html>
+          MATTER_DECK_PILOT_EOF
+          cat > 'renderer.js' <<'MATTER_DECK_PILOT_EOF'
+          const byId = (id) => document.getElementById(id);
+          const matter = byId('matter');
+          const task = byId('task');
+          const saveStatus = byId('save-status');
+          const updateStatus = byId('update-status');
+          const check = byId('check');
+          const install = byId('install');
+
+          window.pilot.read().then((data) => {
+            byId('version').textContent = `Version ${data.version}`;
+            matter.value = data.matter;
+            task.value = data.task;
+            updateStatus.textContent = data.status;
+            check.disabled = !data.canUpdate;
+          });
+
+          async function saveWorkspace() {
+            const saved = await window.pilot.save(matter.value, task.value);
+            matter.value = saved.matter;
+            task.value = saved.task;
+            saveStatus.textContent = 'Saved to the pilot workspace.';
+          }
+
+          byId('workspace').addEventListener('submit', async (event) => {
+            event.preventDefault();
+            try {
+              await saveWorkspace();
+            } catch (error) {
+              saveStatus.textContent = error.message;
+            }
+          });
+
+          check.addEventListener('click', () => window.pilot.check());
+          install.addEventListener('click', async () => {
+            try {
+              await saveWorkspace();
+              await window.pilot.install();
+            } catch (error) {
+              saveStatus.textContent = error.message;
+            }
+          });
+
+          window.pilot.onUpdate(({ status, downloaded }) => {
+            updateStatus.textContent = status;
+            check.disabled = downloaded;
+            install.hidden = !downloaded;
+          });
+          MATTER_DECK_PILOT_EOF
+          cat > 'styles.css' <<'MATTER_DECK_PILOT_EOF'
+          body { margin: 0; color: #192823; background: #f4f7f4; font: 16px system-ui, sans-serif; }
+          main { max-width: 35rem; margin: auto; padding: 1.5rem; }
+          header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+          h1 { margin: 0; font-size: 1.5rem; }
+          form, section { margin-top: 1rem; padding: 1rem; border: 1px solid #b9c6bf; background: #fff; border-radius: .5rem; }
+          label, input { display: block; }
+          input { box-sizing: border-box; width: 100%; margin: .25rem 0 .75rem; padding: .4rem; font: inherit; }
+          button { padding: .4rem .65rem; font: inherit; }
+          output { margin-left: .5rem; }
+          section p { margin-top: 0; overflow-wrap: anywhere; }
+          MATTER_DECK_PILOT_EOF
+          cat > 'verify-builds.cjs' <<'MATTER_DECK_PILOT_EOF'
+          const assert = require('node:assert/strict');
+          const { createHash } = require('node:crypto');
+          const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join } = require('node:path');
+          const { gunzipSync } = require('node:zlib');
+          const asar = require('@electron/asar');
+          const yaml = require('js-yaml');
+          const { GitHubProvider } = require('electron-updater/out/providers/GitHubProvider');
+
+          const directory = mkdtempSync(join(tmpdir(), 'matter-deck-pilot-'));
+          const database = join(directory, 'synthetic-workspace.db');
+
+          function inspect(version) {
+            const dist = join(__dirname, `dist-${version}`);
+            const resources = join(dist, 'win-unpacked', 'resources');
+            const updateConfig = yaml.load(readFileSync(join(resources, 'app-update.yml'), 'utf8'));
+            assert.equal(updateConfig.owner, 'wdrwork');
+            assert.equal(updateConfig.repo, 'matter-deck-releases');
+            assert.equal(updateConfig.provider, 'github');
+            assert.equal(updateConfig.private, false);
+
+            const archive = join(resources, 'app.asar');
+            const manifest = JSON.parse(asar.extractFile(archive, 'package.json'));
+            assert.equal(manifest.version, version);
+            assert.equal(manifest.name, 'matter-deck-update-pilot');
+            for (const entry of asar.listPackage(archive)) {
+              assert.doesNotMatch(entry, /(?:\.db$|\/\.git(?:\/|$)|\/\.env(?:\/|$))/);
+            }
+
+            const release = yaml.load(readFileSync(join(dist, 'latest.yml'), 'utf8'));
+            const asset = release.files[0];
+            const expectedFilename = `MatterDeckUpdatePilot-Setup-${version}.exe`;
+            assert.equal(release.version, version);
+            assert.equal(asset.url, expectedFilename);
+            const installer = readFileSync(join(dist, expectedFilename));
+            assert.equal(installer.subarray(0, 2).toString(), 'MZ');
+            assert.equal(installer.length, asset.size);
+            assert.equal(createHash('sha512').update(installer).digest('base64'), asset.sha512);
+            const blockmap = JSON.parse(gunzipSync(readFileSync(join(dist, `${expectedFilename}.blockmap`))));
+            assert.ok(blockmap.files.length > 0);
+
+            const workspaceSource = join(directory, `workspace-${version}.cjs`);
+            writeFileSync(workspaceSource, asar.extractFile(archive, 'workspace.cjs'));
+            console.log(`PASS ${version}: GitHub update target, Windows installer, SHA-512 and blockmap`);
+            return require(workspaceSource).openWorkspace;
+          }
+
+          async function checkGitHubReleaseLookup() {
+            const repository = '/wdrwork/matter-deck-releases/releases';
+            const tag = 'v0.1.1';
+            const manifest = readFileSync(join(__dirname, 'dist-0.1.1', 'latest.yml'), 'utf8');
+            const fakeResponses = new Map([
+              [`${repository}.atom`, `<feed><entry><link href="https://github.com${repository}/tag/${tag}"/><title>Pilot 0.1.1</title><content>Synthetic update test</content></entry></feed>`],
+              [`${repository}/latest`, JSON.stringify({ tag_name: tag })],
+              [`${repository}/download/${tag}/latest.yml`, manifest],
+            ]);
+            const provider = new GitHubProvider(
+              { provider: 'github', owner: 'wdrwork', repo: 'matter-deck-releases' },
+              { currentVersion: '0.1.0', allowPrerelease: false, fullChangelog: false },
+              {
+                platform: 'win32',
+                executor: {
+                  async request({ hostname, path }) {
+                    assert.equal(hostname, 'github.com');
+                    assert.ok(fakeResponses.has(path), `Unexpected request for ${path}`);
+                    return fakeResponses.get(path);
+                  },
+                },
+              },
+            );
+
+            const release = await provider.getLatestVersion();
+            assert.equal(release.version, '0.1.1');
+            const [{ url }] = provider.resolveFiles(release);
+            assert.equal(url.pathname, `${repository}/download/${tag}/MatterDeckUpdatePilot-Setup-0.1.1.exe`);
+            console.log('PASS: Electron resolves the updated installer from simulated GitHub release responses');
+          }
+
+          function checkPackagesAndData() {
+            const openInitial = inspect('0.1.0');
+            const openUpdate = inspect('0.1.1');
+            const initial = openInitial(database);
+            initial.save('Synthetic matter from initial build', 'Task saved before the update');
+            initial.close();
+            const updated = openUpdate(database);
+            assert.equal(updated.read().matter, 'Synthetic matter from initial build');
+            assert.equal(updated.read().task, 'Task saved before the update');
+            updated.save('Synthetic matter from initial build', 'Task saved after the update');
+            updated.close();
+            const reopened = openUpdate(database);
+            assert.equal(reopened.read().task, 'Task saved after the update');
+            reopened.close();
+            console.log('PASS: SQLite fixture survives opening and editing with the packaged update code');
+          }
+
+          (async () => {
+            checkPackagesAndData();
+            await checkGitHubReleaseLookup();
+          })().finally(() => {
+            rmSync(directory, { recursive: true, force: true });
+          }).catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          MATTER_DECK_PILOT_EOF
+      - name: Build and verify both Windows versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd pilot
+          npm install --no-audit --no-fund
+          npm run build:win -- --config.win.signAndEditExecutable=false --config.directories.output=dist-0.1.0
+          npm version 0.1.1 --no-git-tag-version
+          npm run build:win -- --config.win.signAndEditExecutable=false --config.directories.output=dist-0.1.1
+          node verify-builds.cjs
+          for version in 0.1.0 0.1.1; do
+            installer="MatterDeckUpdatePilot-Setup-$version.exe"
+            mkdir -p "release-files/v$version"
+            cp "dist-$version/$installer" "dist-$version/$installer.blockmap" "dist-$version/latest.yml" "release-files/v$version/"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-pilot-release-files
+          path: pilot/release-files
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-pilot-release-files
+          path: release-files
+      - name: Publish the two pilot releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for version in 0.1.0 0.1.1; do
+            tag="v$version"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+              gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[].name" > release-assets.txt
+              grep -Fx "MatterDeckUpdatePilot-Setup-$version.exe" release-assets.txt
+              grep -Fx "MatterDeckUpdatePilot-Setup-$version.exe.blockmap" release-assets.txt
+              grep -Fx "latest.yml" release-assets.txt
+              continue
+            fi
+            latest="--latest=false"
+            if [[ "$version" == 0.1.1 ]]; then latest="--latest"; fi
+            installer="release-files/$tag/MatterDeckUpdatePilot-Setup-$version.exe"
+            gh release create "$tag" "$installer" "$installer.blockmap" "release-files/$tag/latest.yml" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "$latest" \
+              --title "Matter Deck Update Pilot $version" \
+              --notes "Unsigned Windows x64 installer for the standalone update pilot. Use synthetic test data only."
+          done
